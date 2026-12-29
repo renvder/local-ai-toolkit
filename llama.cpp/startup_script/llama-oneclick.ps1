@@ -41,8 +41,58 @@
 #  and a new one is generated. Per-model ctx-size is a fixed number measured by llama.cpp's
 #  own llama-fit-params tool for this GPU + model, with the mmproj file
 #  size added to the fit reserve (auto-fit does NOT count mmproj VRAM).
+#  The fit is asked for the VRAM-tier ctx first (32768 on 16 GB): fit's
+#  own default shrinks ctx to its 4096 floor BEFORE offloading weights,
+#  which left big MoE models (Gemma 4 26B A4B) at ctx-size 4096. Asking
+#  for the tier ctx makes fit offload MoE experts / layers to system RAM
+#  instead; the placement it picks (-ngl / -ot) is written to presets.ini
+#  next to ctx-size. Only if that cannot fit does the target step down
+#  (16384, then 8192, then the old shrink-ctx measurement).
 #  Launching never recalculates it: a ctx-size written in presets.ini
 #  is explicit, so --fit leaves it alone. Edit the file freely afterwards.
+#
+#  DSpark speculative decoding (Inkling-2-Mini, mainline GGUF + dspark-* drafter):
+#    A dspark-*.gguf drafter anywhere under models\ (renamed from .gguf_file to
+#    .gguf) is moved to models\_drafters\ so llama.cpp never pairs it by itself.
+#    If the runtime cannot use it (no draft-dspark support, or the drafter file
+#    does not load), the launcher tries runtime\dspark\, then one official
+#    update, and otherwise warns and writes the model WITHOUT a drafter; other
+#    models are never affected.
+#    Where DSpark is usable, the launcher MEASURES it once per model/GPU/llama.cpp
+#    build (no DSpark vs n-max 2 and 3; English writing, Chinese writing, code)
+#    and writes one of: DSpark on (faster on all three), the normal entry plus
+#    an extra "<model>-dspark" entry (faster on code only), or no DSpark.
+#    Results are cached in dspark-tune.json. presets.ini is also regenerated
+#    when the GPU, backend or llama.cpp build changes (env-signature line).
+#    Set $DSPARK = "off" below to disable all of this.
+#    The drafter is a sidecar: it is never listed as a selectable model.
+#
+#  MTP speculative decoding (e.g. Gemma 4 + mtp-* drafter):
+#    Same treatment as DSpark: an mtp-*.gguf drafter in the model's folder
+#    (moved to models\_drafters\ so llama.cpp never pairs it by itself) is
+#    probed against the runtime, measured once (no MTP vs n-max 3 and 4;
+#    English writing, Chinese writing, code), and written to presets.ini
+#    only where it measures faster. If the runtime has no draft-mtp support
+#    or cannot read the drafter, the launcher warns and writes the model
+#    WITHOUT a drafter; other models are never affected.
+#    Set $MTP = "off" below to disable all of this.
+#
+#  Automatic speculative-decoding discovery (all other types):
+#    The launcher does not hard-code the list of speculative types. At
+#    startup it parses the runtime's own --help output for the --spec-type
+#    values this build supports (draft-*, ngram-*), scans models\ for
+#    drafter files (known prefixes such as dflash-/eagle3-/draft-, the
+#    same prefixes for any future draft-<type>, plus suspected drafters
+#    whose name carries draft/drafter/assistant next to the model name),
+#    pairs each drafter with its main model by name, probes that the
+#    runtime can load it, measures it once, and enables it only where it
+#    measures faster; anything unusable degrades to "no drafter" for that
+#    model only. So when upstream ships a new speculative type, updating
+#    the runtime (update.bat) is enough -- no launcher change is needed.
+#    ngram-* types need no drafter file and are reported but not enabled
+#    automatically (their gains are workload-specific and they have no
+#    file to pair or measure against a model). Set $SPEC_AUTO = "off"
+#    below to disable discovery of types other than DSpark/MTP.
 #
 #  The script keeps the existing model/router/VRAM/preset logic below.
 # =====================================================================
@@ -60,6 +110,45 @@ $MAX_PREDICT = 16384
 $THINKING = "off"
 $YARN_CTX = 0
 $YARN_ORIG_CTX = 32768
+$DSPARK = "auto"                  # auto | off
+$DSPARK_FAMILIES = @("Inkling-2-Mini")   # model families that have a dspark-* drafter
+$DSPARK_NMAX_CANDIDATES = @(2, 3)   # --spec-draft-n-max values the auto-tune compares (5 measured worst on every test so far)
+$DSPARK_MIN_GAIN = 1.10           # DSpark counts as "faster" only if >= 10% above the no-DSpark speed
+# Three workloads. DSpark helps predictable text (code) but can HURT long free-form writing, and how much
+# depends on the output language (measured: English writing ~1.5x faster, Chinese writing ~0.7x). The launcher
+# cannot know which language will be used, so it tests both and requires DSpark to win on all of them.
+$DSPARK_WRITING_TEXT_EN = "Write a very long speech, at least 1500 words, analysing whether AI could cause mass unemployment by the end of 2027. Use several sections and concrete examples."
+$DSPARK_WRITING_TEXT_ZH = -join ([char[]]@(0x7D66,0x6211,0x5BEB,0x4E00,0x7BC7,0x0020,0x0031,0x0035,0x0030,0x0030,0x0020,0x5B57,0x5DE6,0x53F3,0x7684,0x6F14,0x8B1B,0x7A3F,0xFF0C,0x4E3B,0x8981,0x5167,0x5BB9,0x4EE5,0x5206,0x6790,0x0020,0x0041,0x0049,0x0020,0x662F,0x5426,0x6703,0x5728,0x0020,0x0032,0x0030,0x0032,0x0037,0x0020,0x5E74,0x5E95,0x9020,0x6210,0x5168,0x4EBA,0x985E,0x5931,0x696D,0x70BA,0x8A71,0x984C,0x3002))   # Chinese prompt, stored as code points to keep this file ASCII
+$DSPARK_TUNE_PROMPTS = @(
+    @{ name = "writing-en"; tokens = 600; text = $DSPARK_WRITING_TEXT_EN },
+    @{ name = "writing-zh"; tokens = 600; text = $DSPARK_WRITING_TEXT_ZH },
+    @{ name = "code";       tokens = 300; text = "Write a Python function that reads a CSV file and returns the average of every numeric column. Add comments and a short usage example." }
+)
+$DSPARK_DRAFT_NGL = 99            # -ngld
+$MTP = "auto"                     # auto | off
+$MTP_NMAX_CANDIDATES = @(3, 4)    # --spec-draft-n-max values the auto-tune compares (3 = Gemma 4 recommended starting point)
+$MTP_MIN_GAIN = 1.10              # MTP counts as "faster" only if >= 10% above the no-MTP speed
+$MTP_DRAFT_NGL = 99               # -ngld
+$SPEC_AUTO = "auto"               # auto | off  (discover speculative types beyond DSpark/MTP from --help)
+$SPEC_AUTO_MIN_GAIN = 1.10        # a discovered type counts as "faster" only if >= 10% above no-spec speed
+$SPEC_AUTO_DRAFT_NGL = 99         # -ngld for discovered types
+# n-max candidates per type; types not listed (including future ones) use
+# the generic pair. DSpark/MTP keep their measured candidates above.
+$SPEC_NMAX_CANDIDATES = @{
+    "draft-dflash" = @(7, 15)     # block drafter: trained block size clamps n-max
+    "draft-eagle3" = @(3, 5)
+    "draft-simple" = @(3, 5)
+}
+$SPEC_GENERIC_NMAX_CANDIDATES = @(3, 5)
+$DRAFT_PREFIX_RE = '^(dspark|mtp|dflash|eagle3|eagle|draft)-'   # sidecar drafter file names (same rule as llama.cpp)
+$script:DsparkActive = $false
+$script:DsparkCaps = $null
+$script:MtpActive = $false
+$script:MtpCaps = $null
+$script:SpecTypes = @()           # --spec-type values parsed from the runtime --help
+$script:SpecRegistry = [ordered]@{}  # spec-type -> @{ Label; Caps; Candidates; MinGain; DraftNgl; Suffix; Active }
+$script:ProbeDraft = $null
+$script:HelpCache = @{}
 
 function Say($msg, $color = "White") { Write-Host $msg -ForegroundColor $color }
 function Fail($msg) { Say ""; Say "  $msg" Red; Read-Host "  Press Enter to exit"; exit 1 }
@@ -569,7 +658,677 @@ function Install-PortableRuntime {
     }
 }
 
+
+# ---------------------------------------------------------------------
+# 2a. DSpark helpers
+# ---------------------------------------------------------------------
+function Get-ExeHelp($exePath) {
+    if ($script:HelpCache.ContainsKey($exePath)) { return $script:HelpCache[$exePath] }
+    $prev = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"     # PS 5.1: native stderr + Stop would abort here
+    $txt = ""
+    try { $txt = (& $exePath --help 2>&1 | ForEach-Object { "$_" }) -join "`n" } catch { }
+    $ErrorActionPreference = $prev
+    $script:HelpCache[$exePath] = $txt
+    return $txt
+}
+
+# Returns the preset key names this runtime uses for a speculative-decoding
+# drafter type ("draft-dspark" / "draft-mtp"), or $null when the runtime
+# cannot do it (older build / build without the merge).
+function Get-SpecCaps($exePath, $specType) {
+    if (-not $exePath -or -not (Test-Path $exePath)) { return $null }
+    $h = Get-ExeHelp $exePath
+    if (-not $h) { return $null }
+    if ($h -notmatch [regex]::Escape($specType)) { return $null }
+    if ($h -notmatch '--spec-type') { return $null }
+    if ($h -notmatch '--spec-draft-n-max') { return $null }
+    $model = $null
+    foreach ($f in @("--spec-draft-model", "--model-draft")) { if ($h -match [regex]::Escape($f)) { $model = $f; break } }
+    $ngl = $null
+    foreach ($f in @("--spec-draft-ngl", "--n-gpu-layers-draft", "--gpu-layers-draft")) { if ($h -match [regex]::Escape($f)) { $ngl = $f; break } }
+    if (-not $model -or -not $ngl) { return $null }
+    return @{ Model = $model.TrimStart('-'); Ngl = $ngl.TrimStart('-'); Type = "spec-type"; NMax = "spec-draft-n-max" }
+}
+
+# Parse the --spec-type values this runtime supports from its --help text.
+# Help formats seen upstream:
+#   --spec-type none,draft-simple,draft-eagle3,draft-mtp,...,ngram-mod
+#   --spec-type [none|draft-simple|draft-mtp|ngram-mod]
+# Only the segment right after --spec-type is read, so unrelated mentions
+# of a type elsewhere in the help cannot invent support. Returns the
+# values in help order, without "none".
+function Get-SpecTypesFromHelp($helpText) {
+    $types = @()
+    if (-not $helpText) { return $types }
+    foreach ($m in [regex]::Matches($helpText, '--spec-type(?![-\w])\s*\[?([^\]\r\n]*)')) {
+        foreach ($tok in ($m.Groups[1].Value -split '[|,\s]+')) {
+            $t = $tok.Trim().Trim('[', ']', '(', ')', '.', ';', ':').ToLower()
+            if ($t -match '^(draft|ngram)-[a-z0-9][a-z0-9-]*$' -and $types -notcontains $t) { $types += $t }
+        }
+        if ($types.Count -gt 0) { break }
+    }
+    return $types
+}
+
+function Get-SpecTypes($exePath) {
+    if (-not $exePath -or -not (Test-Path $exePath)) { return @() }
+    return @(Get-SpecTypesFromHelp (Get-ExeHelp $exePath))
+}
+
+# Human label / preset-entry suffix / n-max candidates for a spec type.
+# Known types keep their established names; a future draft-<type> gets a
+# derived label so no launcher change is needed when upstream adds one.
+function Get-SpecLabel($specType) {
+    switch ($specType) {
+        "draft-dspark" { return "DSpark" }
+        "draft-mtp"    { return "MTP" }
+        "draft-dflash" { return "DFlash" }
+        "draft-eagle3" { return "Eagle3" }
+        "draft-simple" { return "Draft" }
+        default {
+            $stem = $specType -replace '^(draft|ngram)-', ''
+            return (($stem -split '-' | ForEach-Object {
+                if ($_.Length -gt 0) { $_.Substring(0, 1).ToUpper() + $_.Substring(1) }
+            }) -join '')
+        }
+    }
+}
+
+function Get-SpecSuffix($specType) {
+    switch ($specType) {
+        "draft-dspark" { return "-dspark" }
+        "draft-mtp"    { return "-mtp" }
+        default        { return "-" + ($specType -replace '^draft-', '') }
+    }
+}
+
+function Get-SpecNmaxCandidates($specType) {
+    switch ($specType) {
+        "draft-dspark" { return $DSPARK_NMAX_CANDIDATES }
+        "draft-mtp"    { return $MTP_NMAX_CANDIDATES }
+        default {
+            if ($SPEC_NMAX_CANDIDATES.ContainsKey($specType)) { return $SPEC_NMAX_CANDIDATES[$specType] }
+            return $SPEC_GENERIC_NMAX_CANDIDATES
+        }
+    }
+}
+
+# File-name prefixes that mark a drafter for a spec type. draft-foo files
+# are conventionally named foo-*.gguf (dspark-*, mtp-*, dflash-*); accept
+# draft-foo-* too, plus the eagle spelling variants.
+function Get-SpecDraftPrefixes($specType) {
+    $stem = $specType -replace '^draft-', ''
+    $prefixes = @("$stem-", "$specType-")
+    if ($specType -eq "draft-eagle3") { $prefixes += "eagle-" }
+    if ($specType -eq "draft-simple") { $prefixes += "draft-" }
+    return @($prefixes | Select-Object -Unique)
+}
+
+# Is this file name a sidecar drafter (never a selectable main model)?
+# Known/future prefixes, plus suspected drafters: a draft/drafter/assistant
+# marker as a name component (model-draft.gguf, model_assistant.gguf).
+function Test-IsDraftFileName($name) {
+    if ($name -match $DRAFT_PREFIX_RE) { return $true }
+    if ($name -match '(?i)(^|[-_.])(draft|drafter|assistant)([-_.]|$)') { return $true }
+    return $false
+}
+
+# Does this runtime accept the drafter's tensor shapes? The only reliable
+# test is the loader the server itself uses, so start llama-server briefly with
+# the drafter as its model (CPU only, tiny context) and read its log. Only a
+# clear shape / load error counts as "incompatible"; anything unclear (timeout,
+# other error) is treated as OK so a false alarm cannot disable DSpark.
+function Read-SharedText($path) {
+    try {
+        $fs = [System.IO.File]::Open($path, 'Open', 'Read', 'ReadWrite')
+        try { $sr = New-Object System.IO.StreamReader($fs); return $sr.ReadToEnd() } finally { $fs.Close() }
+    } catch { return "" }
+}
+
+function Test-DraftLoads($exePath, $draftPath) {
+    if (-not $draftPath -or -not (Test-Path $draftPath)) { return $true }
+    $listener = New-Object System.Net.Sockets.TcpListener([System.Net.IPAddress]::Loopback, 0)
+    $listener.Start(); $port = $listener.LocalEndpoint.Port; $listener.Stop()
+    $tag = [guid]::NewGuid().ToString("N")
+    $outF = Join-Path $env:TEMP "llama-probe-$tag.out"
+    $errF = Join-Path $env:TEMP "llama-probe-$tag.err"
+    $proc = $null
+    $verdict = $true
+    try {
+        $argLine = '-m "' + $draftPath + '" -ngl 0 -c 64 --host 127.0.0.1 --port ' + $port
+        $proc = Start-Process -FilePath $exePath -ArgumentList $argLine -PassThru -WindowStyle Hidden `
+                -RedirectStandardOutput $outF -RedirectStandardError $errF
+        $sw = [System.Diagnostics.Stopwatch]::StartNew()
+        while ($sw.Elapsed.TotalSeconds -lt 40) {
+            Start-Sleep -Milliseconds 500
+            $txt = (Read-SharedText $outF) + "`n" + (Read-SharedText $errF)
+            if ($txt -match 'wrong shape|check_tensor_dims') { $verdict = $false; break }
+            if ($txt -match 'listening on|server is listening') { break }
+            if ($proc.HasExited) { break }
+        }
+    } catch { $verdict = $true }
+    finally {
+        if ($proc -and -not $proc.HasExited) { try { $proc.Kill() } catch { } }
+        Remove-Item $outF, $errF -Force -ErrorAction SilentlyContinue
+    }
+    return $verdict
+}
+
+# Returns the DSpark flag names when this runtime has DSpark AND can read
+# the drafter, otherwise $null.
+function Test-SpecRuntime($exePath, $specType, $label) {
+    $c = Get-SpecCaps $exePath $specType
+    if (-not $c) { return $null }
+    if (-not (Test-DraftLoads $exePath $script:ProbeDraft)) {
+        Say "  This build knows $label but cannot read the drafter file (format mismatch)." Yellow
+        return $null
+    }
+    return $c
+}
+
+function Test-DsparkRuntime($exePath) { return (Test-SpecRuntime $exePath "draft-dspark" "DSpark") }
+
+function Test-DsparkFamily($name) {
+    foreach ($fam in $DSPARK_FAMILIES) { if ($name -match [regex]::Escape($fam)) { return $true } }
+    return $false
+}
+
+# Best drafter for one main model file: same folder first, then anywhere
+# under models\. Only dspark-* files of the same family. Q8_0 is the
+# recommended drafter (smallest, least VRAM); a BF16 drafter is only a
+# fallback, so prefer Q8_0, then the smallest file.
+function Find-DsparkDraft($mainFile) {
+    if (-not (Test-DsparkFamily $mainFile.Name)) { return $null }
+    $all = @(Get-ChildItem $MODELS_DIR -Recurse -Filter "dspark-*.gguf" -File -ErrorAction SilentlyContinue |
+             Where-Object { Test-DsparkFamily $_.Name })
+    if ($all.Count -eq 0) { return $null }
+    $best = $all | Sort-Object -Property @(
+        @{ Expression = { if ($_.DirectoryName -eq $mainFile.DirectoryName) { 0 } else { 1 } } },
+        @{ Expression = { if ($_.Name -match 'Q8_0') { 0 } else { 1 } } },
+        @{ Expression = { $_.Length } },
+        @{ Expression = { $_.Name } }
+    ) | Select-Object -First 1
+    return $best
+}
+
+# Drafter for one main model file and one spec type: a file in the same
+# folder (or already moved to models\_drafters\) whose name carries the
+# type prefix (mtp-*, dflash-*, a future foo-* for draft-foo) and whose
+# remaining stem matches the main model name (mtp-gemma-4-26B-A4B-it.gguf
+# pairs with gemma-4-26B-A4B-it-UD-IQ4_XS.gguf). Suspected drafters with
+# an unknown prefix also pair when the name carries a draft/drafter/
+# assistant marker next to the model stem. Prefer an exact prefix match,
+# then Q8_0, then the smallest file.
+function Find-SpecDraft($mainFile, $specType) {
+    $mainStem = [System.IO.Path]::GetFileNameWithoutExtension($mainFile.Name)
+    $prefixes = @(Get-SpecDraftPrefixes $specType)
+    $dirs = @($mainFile.DirectoryName, (Join-Path $MODELS_DIR "_drafters")) | Select-Object -Unique
+    $scored = @()
+    foreach ($d in $dirs) {
+        if (-not (Test-Path $d)) { continue }
+        foreach ($f in @(Get-ChildItem $d -Filter "*.gguf" -File -ErrorAction SilentlyContinue)) {
+            if ($f.FullName -eq $mainFile.FullName) { continue }
+            if ($f.Name -match '^mmproj') { continue }
+            $stem = [System.IO.Path]::GetFileNameWithoutExtension($f.Name)
+            $rank = $null; $rest = $null
+            foreach ($pre in $prefixes) {
+                if ($stem.ToLower().StartsWith($pre)) { $rank = 0; $rest = $stem.Substring($pre.Length); break }
+            }
+            # A file carrying another type's known prefix belongs to that
+            # type only; never let an unknown type claim it as suspected.
+            $knownPrefix = @("dspark-","mtp-","dflash-","eagle3-","eagle-","draft-") |
+                Where-Object { $stem.ToLower().StartsWith($_) }
+            if ($null -eq $rank -and -not $knownPrefix -and (Test-IsDraftFileName $f.Name)) {
+                # Unknown prefix / marker naming: strip marker components
+                # and require the rest to still name the main model.
+                $rank = 1
+                $rest = $stem -replace '(?i)(^|[-_.])(draft|drafter|assistant)(?=[-_.]|$)', '$1'
+                $rest = $rest.Trim('-', '_', '.')
+                # A leading unknown prefix (foo-<model>) also pairs.
+                if ($rest -match '^[A-Za-z0-9]+[-_](.+)$' -and (($mainStem -like "$($Matches[1])*") -or ($Matches[1] -like "$mainStem*"))) {
+                    $rest = $Matches[1]
+                }
+            }
+            if ($null -eq $rank -or -not $rest) { continue }
+            if (($mainStem -like "$rest*") -or ($rest -like "$mainStem*")) {
+                $scored += @{ File = $f; Rank = $rank }
+            }
+        }
+    }
+    if ($scored.Count -eq 0) { return $null }
+    $best = $scored | Sort-Object -Property @(
+        @{ Expression = { $_.Rank } },
+        @{ Expression = { if ($_.File.Name -match 'Q8_0') { 0 } else { 1 } } },
+        @{ Expression = { $_.File.Length } },
+        @{ Expression = { $_.File.Name } }
+    ) | Select-Object -First 1
+    return $best.File
+}
+
+function Find-MtpDraft($mainFile) { return (Find-SpecDraft $mainFile "draft-mtp") }
+
+function Get-RelToRoot($fullPath) {
+    $r = $ROOT.TrimEnd('\', '/')
+    if ($fullPath.StartsWith($r, [System.StringComparison]::OrdinalIgnoreCase)) {
+        return "./" + $fullPath.Substring($r.Length).TrimStart('\', '/').Replace('\', '/')
+    }
+    return $fullPath.Replace('\', '/')
+}
+
+
+# update.bat path: after the runtime update, also settle DSpark (compat probe,
+# custom build, source build) so one double-click fixes everything.
+function Invoke-DsparkAfterUpdate($exePath) {
+    $script:exe = $exePath
+    $script:HelpCache = @{}
+    Initialize-Dspark
+    Initialize-SpecAuto
+    if ($script:DsparkActive) { Say "  DSpark ready. Start the server with start.bat." Green }
+    if ($script:MtpActive) { Say "  MTP ready. Start the server with start.bat." Green }
+    foreach ($t in @($script:SpecRegistry.Keys)) {
+        if ($t -ne "draft-dspark" -and $t -ne "draft-mtp" -and $script:SpecRegistry[$t].Active) {
+            Say "  $($script:SpecRegistry[$t].Label) ready. Start the server with start.bat." Green
+        }
+    }
+}
+
+# llama.cpp's router auto-pairs a dspark-*/mtp-* file that sits next to a model and
+# then tries to load it, even when presets.ini asks for no drafter (a bad
+# drafter then kills the whole model). Keep all drafters in models\_drafters\,
+# where they are never paired automatically; presets.ini points to them
+# explicitly when DSpark is usable.
+function Move-DraftersAside {
+    $dest = Join-Path $MODELS_DIR "_drafters"
+    # Known prefixes plus any prefix the runtime itself advertises
+    # (draft-foo -> foo-*), so a future type's drafter is also kept out
+    # of llama.cpp's own auto-pairing. Marker-named suspected drafters
+    # (model-draft.gguf) are moved too; main models never match either.
+    $prefixes = @("dspark-", "mtp-", "dflash-", "eagle3-", "eagle-", "draft-")
+    foreach ($t in @($script:SpecTypes)) {
+        if ($t -like "draft-*") { $prefixes += @(Get-SpecDraftPrefixes $t) }
+    }
+    $prefixes = @($prefixes | Select-Object -Unique)
+    $files = @(Get-ChildItem $MODELS_DIR -Recurse -File -ErrorAction SilentlyContinue |
+               Where-Object {
+                   $n = $_.Name.ToLower()
+                   ($_.Name -match '\.gguf$') -and $_.DirectoryName -ne $dest -and
+                   (@($prefixes | Where-Object { $n.StartsWith($_) }).Count -gt 0 -or
+                    $_.Name -match '(?i)(^|[-_.])(draft|drafter|assistant)([-_.]|$)\.gguf$' -or
+                    $_.Name -match '(?i)[-_.](draft|drafter|assistant)\.gguf$')
+               })
+    foreach ($f in $files) {
+        try {
+            if (-not (Test-Path $dest)) { New-Item -ItemType Directory -Path $dest | Out-Null }
+            $target = Join-Path $dest $f.Name
+            if (Test-Path $target) { Say "  Drafter $($f.Name) already exists in models\_drafters; left in place." Yellow; continue }
+            Move-Item -LiteralPath $f.FullName -Destination $target
+            Say "  Moved drafter $($f.Name) to models\_drafters\ (stops llama.cpp from auto-loading it)." Cyan
+        } catch { Say "  Could not move $($f.Name): $($_.Exception.Message)" Yellow }
+    }
+}
+
+# ---------------------------------------------------------------------
+# DSpark auto-tune: measure, do not guess. For each model + drafter the
+# launcher starts a temporary llama-server a few times (no DSpark, then each
+# n-max candidate) and generates two workloads (long free-form writing, and
+# code), reading the server's own speed numbers. Result modes:
+#   on      DSpark is >= 10% faster on BOTH workloads -> the normal model entry uses it
+#   variant DSpark only wins on code -> normal entry stays plain, and an extra
+#           "<model>-dspark" entry is offered in the model list
+#   off     no clear win -> no DSpark
+# Results are cached in dspark-tune.json (keyed by GPU, backend, llama.cpp
+# build, model and drafter files), so later launches cost nothing.
+# ---------------------------------------------------------------------
+function Join-ProcArgs($list) {
+    $parts = @()
+    foreach ($x in $list) {
+        $s = [string]$x
+        if ($s -match '[\s"]') { $s = '"' + ($s -replace '"', '\"') + '"' }
+        $parts += $s
+    }
+    return ($parts -join ' ')
+}
+
+function Get-FreePort {
+    $l = New-Object System.Net.Sockets.TcpListener([System.Net.IPAddress]::Loopback, 0)
+    $l.Start(); $p = $l.LocalEndpoint.Port; $l.Stop()
+    return $p
+}
+
+function Invoke-TuneRequest($port, $prompt, $maxTokens) {
+    $body = @{ model = "tune"; messages = @(@{ role = "user"; content = $prompt }); max_tokens = $maxTokens; stream = $false; cache_prompt = $false } |
+            ConvertTo-Json -Depth 6 -Compress
+    $bytes = [System.Text.Encoding]::UTF8.GetBytes($body)
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    $resp = Invoke-RestMethod -Uri "http://127.0.0.1:$port/v1/chat/completions" -Method Post -Body $bytes -ContentType "application/json" -TimeoutSec 900
+    return @{ Resp = $resp; Sec = $sw.Elapsed.TotalSeconds }
+}
+
+# Start one temporary server, run both workloads, return tokens/s per workload (+ draft counters), or $null on any failure.
+function Measure-ServerSpeed($argLine, $port) {
+    $tmp = [System.IO.Path]::GetTempPath()
+    $id = [guid]::NewGuid().ToString("N")
+    $outF = Join-Path $tmp "llama-tune-$id.out"
+    $errF = Join-Path $tmp "llama-tune-$id.err"
+    $proc = $null
+    $result = $null
+    try {
+        $proc = Start-Process -FilePath $script:exe -ArgumentList $argLine -PassThru -WindowStyle Hidden `
+                -RedirectStandardOutput $outF -RedirectStandardError $errF
+        $ready = $false
+        $sw = [System.Diagnostics.Stopwatch]::StartNew()
+        while ($sw.Elapsed.TotalSeconds -lt 300) {
+            if ($proc.HasExited) { break }
+            try {
+                $r = Invoke-WebRequest -Uri "http://127.0.0.1:$port/health" -UseBasicParsing -TimeoutSec 3
+                if ($r.StatusCode -eq 200) { $ready = $true; break }
+            } catch { }
+            Start-Sleep -Milliseconds 700
+        }
+        if ($ready) {
+            [void](Invoke-TuneRequest $port "Say hello." 8)    # warm-up (graph build, caches)
+            $rates = @{}; $drafted = 0; $accepted = 0
+            foreach ($p in $DSPARK_TUNE_PROMPTS) {
+                $t = Invoke-TuneRequest $port $p.text $p.tokens
+                $resp = $t.Resp
+                $v = $null
+                if ($resp.usage -and $resp.usage.completion_tokens -and $t.Sec -gt 0) { $v = [double]$resp.usage.completion_tokens / $t.Sec }
+                if ($resp.timings -and $resp.timings.predicted_per_second) { $v = [double]$resp.timings.predicted_per_second }
+                if ($v) { $rates[$p.name] = $v }
+                if ($resp.timings -and $resp.timings.draft_n) { $drafted += [int]$resp.timings.draft_n }
+                if ($resp.timings -and $resp.timings.draft_n_accepted) { $accepted += [int]$resp.timings.draft_n_accepted }
+            }
+            if ($rates.Count -eq @($DSPARK_TUNE_PROMPTS).Count) {
+                $result = @{ Rates = $rates; Drafted = $drafted; Accepted = $accepted }
+            }
+        }
+    } catch {
+        $result = $null
+    } finally {
+        if ($proc) {
+            if (-not $proc.HasExited) { try { $proc.Kill() } catch { } }
+            try { [void]$proc.WaitForExit(8000) } catch { }
+        }
+        Remove-Item $outF, $errF -Force -ErrorAction SilentlyContinue
+    }
+    return $result
+}
+
+function Get-TuneArgs($mainPath, $mmprojPath, $ctxN, $draftPath, $nmax, $sampling, $port, $specType, $caps, $draftNgl, $placement) {
+    $a = @("-m", $mainPath, "--host", "127.0.0.1", "--port", "$port", "-t", "$threads", "-c", "$ctxN")
+    if ($mmprojPath) { $a += @("--mmproj", $mmprojPath) }
+    if (Has "--parallel")     { $a += @("-np", "1") }
+    if (Has "--ubatch-size")  { $a += @("-ub", "1024") }
+    if (Has "--batch-size")   { $a += @("-b", "2048") }
+    if     ($faMode -eq "value") { $a += @("-fa", "on") }
+    elseif ($faMode -eq "flag")  { $a += "-fa" }
+    if ($kvq -and (Has "--cache-type-k")) {
+        $a += @("--cache-type-k", "q8_0")
+        if ($kvqV) { $a += @("--cache-type-v", "q8_0") }
+    }
+    if (Has "--jinja") { $a += "--jinja" }
+    if ($THINKING -eq "off" -and (Has "--reasoning-budget")) { $a += @("--reasoning-budget", "0") }
+    if ($placement -and ($placement.Ngl -or $placement.OverrideTensor)) {
+        # Measure with the exact placement presets.ini will use, so the
+        # tune numbers match real launches (MoE experts on CPU etc.).
+        if ($placement.Ngl) { $a += @("-ngl", "$($placement.Ngl)") }
+        if ($placement.OverrideTensor -and (Has "--override-tensor")) { $a += @("--override-tensor", $placement.OverrideTensor) }
+        if (Has "--fit-target") { $a += @("--fit-target", $(if ($vramGB -ge 16) { "2048" } else { "1024" })) }
+    }
+    elseif (Has "--fit-target") { $a += @("--fit-target", $(if ($vramGB -ge 16) { "2048" } else { "1024" })) }
+    elseif ($vendor -ne "cpu") { $a += @("-ngl", "99") }
+    if ($sampling) {
+        $a += @("--temp", $sampling.temp, "--top-p", $sampling["top-p"], "--top-k", $sampling["top-k"], "--min-p", $sampling["min-p"])
+    }
+    if ($draftPath) {
+        $a += @("--$($caps.Model)", $draftPath, "--$($caps.Type)", $specType, "--$($caps.NMax)", "$nmax", "--$($caps.Ngl)", "$draftNgl")
+    }
+    return $a
+}
+
+function Measure-TuneConfig($mainPath, $mmprojPath, $ctxN, $draftPath, $nmax, $sampling, $specType, $caps, $draftNgl, $placement) {
+    $port = Get-FreePort
+    $a = Get-TuneArgs $mainPath $mmprojPath $ctxN $draftPath $nmax $sampling $port $specType $caps $draftNgl $placement
+    return (Measure-ServerSpeed (Join-ProcArgs $a) $port)
+}
+
+function Get-DraftTune($label, $specType, $caps, $candidates, $minGain, $draftNgl, $mainFile, $mmprojPath, $draftFile, $ctxBase, $ctxDraft, $sampling, $placeBase, $placeDraft) {
+    $cachePath = Join-Path $PSScriptRoot "dspark-tune.json"
+    $tag = ""
+    try { $tag = [string](Get-LocalReleaseTag $script:exe) } catch { }
+    $cands = ($candidates -join ",")
+    $keyKind = if ($specType -eq "draft-dspark") { "v5" } else { $specType }
+    $placeKey = "{0}/{1}|{2}/{3}" -f $placeBase.Ngl, $placeBase.OverrideTensor, $placeDraft.Ngl, $placeDraft.OverrideTensor
+    $key = ("{0}|{1}|{2}|{3}|{4}|{5}:{6}|{7}:{8}|{9}|{10}|nmax={11}|minGain={12}|place={13}" -f $keyKind, $gpuName, $vramGB, $backend, $tag, $mainFile.Name, $mainFile.Length, $draftFile.Name, $draftFile.Length, $ctxBase, $ctxDraft, $cands, $minGain, $placeKey)
+    $entries = @()
+    if (Test-Path $cachePath) {
+        try {
+            $obj = Get-Content $cachePath -Raw -Encoding UTF8 | ConvertFrom-Json
+            if ($obj.entries) { $entries = @($obj.entries) }
+        } catch { $entries = @() }
+    }
+    foreach ($e in $entries) {
+        if ($e.key -eq $key) {
+            Say "  $label tune (cached) for $($mainFile.Name): $($e.summary)" Cyan
+            return @{ Mode = [string]$e.mode; NMax = [int]$e.nmax; Summary = [string]$e.summary }
+        }
+    }
+    Say ""
+    Say "  $label auto-tune for $($mainFile.Name): first run only, takes several minutes (English + Chinese writing, code) ..." Cyan
+    $fail = @{ Mode = "off"; NMax = 0; Summary = "$label tune failed; $label off" }
+    try {
+        $names = @($DSPARK_TUNE_PROMPTS | ForEach-Object { $_.name })
+        $base = Measure-TuneConfig $mainFile.FullName $mmprojPath $ctxBase $null 0 $sampling $specType $caps $draftNgl $placeBase
+        if (-not $base) {
+            Say "    baseline measurement failed; $label left off for now (will retry next time presets.ini is generated)." Yellow
+            return $fail
+        }
+        $baseTxt = ($names | ForEach-Object { "{0} {1:N1}" -f $_, $base.Rates[$_] }) -join " | "
+        Say ("    without {0}   : {1} t/s" -f $label, $baseTxt) Green
+        $results = @()
+        $cands = @()
+        foreach ($n in $candidates) {
+            $m = Measure-TuneConfig $mainFile.FullName $mmprojPath $ctxDraft $draftFile.FullName $n $sampling $specType $caps $draftNgl $placeDraft
+            if (-not $m) { Say "    $label n-max $n   : measurement failed" Yellow; continue }
+            $gains = @{}
+            $parts = @()
+            foreach ($nm in $names) {
+                $gains[$nm] = $m.Rates[$nm] / $base.Rates[$nm]
+                $parts += ("{0} {1:N1} (x{2:N2})" -f $nm, $m.Rates[$nm], $gains[$nm])
+            }
+            $acc = 0.0
+            if ($m.Drafted -gt 0) { $acc = 100.0 * $m.Accepted / $m.Drafted }
+            Say ("    {0} n-max {1}    : {2} | accepted {3:N0}%" -f $label, $n, ($parts -join " | "), $acc) Green
+            $rec = [ordered]@{ nmax = $n; accepted_pct = [math]::Round($acc, 1) }
+            foreach ($nm in $names) { $rec[$nm + "_tps"] = [math]::Round($m.Rates[$nm], 2) }
+            $results += $rec
+            $minG = ($names | ForEach-Object { $gains[$_] } | Measure-Object -Minimum).Minimum
+            $cands += @{ N = $n; Gains = $gains; MinGain = $minG; CodeGain = $gains["code"] }
+        }
+        $mode = "off"; $nmax = 0
+        $bothBest = $null; $codeBest = $null
+        foreach ($c in $cands) {
+            if ($c.MinGain -ge $minGain -and (-not $bothBest -or $c.MinGain -gt $bothBest.MinGain)) { $bothBest = $c }
+            if ($c.CodeGain -ge $minGain -and (-not $codeBest -or $c.CodeGain -gt $codeBest.CodeGain)) { $codeBest = $c }
+        }
+        if ($bothBest) {
+            $mode = "on"; $nmax = $bothBest.N
+            $summary = ("$label ON, n-max {0}: at least x{1:N2} on every workload (English/Chinese writing, code)" -f $nmax, $bothBest.MinGain)
+        } elseif ($codeBest) {
+            $mode = "variant"; $nmax = $codeBest.N
+            $worst = ($names | Where-Object { $_ -ne "code" -and $codeBest.Gains[$_] -lt $minGain } | ForEach-Object { "{0} x{1:N2}" -f $_, $codeBest.Gains[$_] }) -join ", "
+            $summary = ("$label helps code (x{0:N2}, n-max {1}) but not for ({2}); normal entry stays plain, extra entry offered" -f $codeBest.CodeGain, $nmax, $worst)
+        } else {
+            $summary = "$label OFF: not >= 10% faster on code or writing"
+        }
+        Say "    -> $summary" Cyan
+        $entry = [ordered]@{ key = $key; mode = $mode; nmax = $nmax; summary = $summary; baseline = $base.Rates; results = $results; date = (Get-Date).ToString("o") }
+        $keep = @($entries | Where-Object { $_.key -ne $key })
+        $list = @($keep) + @($entry)
+        if ($list.Count -gt 20) { $list = $list[($list.Count - 20)..($list.Count - 1)] }
+        try {
+            ConvertTo-Json -InputObject ([ordered]@{ entries = [object[]]$list }) -Depth 8 | Set-Content -Path $cachePath -Encoding UTF8
+        } catch { }
+        return @{ Mode = $mode; NMax = $nmax; Summary = $summary }
+    } catch {
+        Say "    auto-tune failed: $($_.Exception.Message)" Yellow
+        return $fail
+    }
+}
+
+# Decide once per launch whether DSpark can be used, and make $script:exe
+# a runtime that supports it when possible. Never throws; any failure
+# degrades to "no drafter" so normal models keep working.
+function Initialize-Dspark {
+    $script:DsparkActive = $false
+    $script:DsparkCaps = $null
+    if (-not (Test-Path $MODELS_DIR)) { return }
+    # Discover what this runtime supports before moving drafters aside,
+    # so future draft-<type> prefixes are recognised too.
+    $script:SpecTypes = @(Get-SpecTypes $script:exe)
+    Move-DraftersAside
+    if ($DSPARK -eq "off") { return }
+
+    $mains = @(Get-ChildItem $MODELS_DIR -Recurse -Filter "*.gguf" -File -ErrorAction SilentlyContinue |
+               Where-Object { $_.Name -notmatch '^mmproj' -and $_.Name -notmatch $DRAFT_PREFIX_RE -and (Test-DsparkFamily $_.Name) })
+    $pairs = @()
+    foreach ($m in $mains) {
+        $d = Find-DsparkDraft $m
+        if ($d) { $pairs += @{ Main = $m; Draft = $d } }
+    }
+    $stray = @(Get-ChildItem $MODELS_DIR -Recurse -Filter "dspark-*.gguf_file" -File -ErrorAction SilentlyContinue)
+    if ($stray.Count -gt 0) {
+        Say ""
+        Say "  Found $($stray[0].Name): rename it from .gguf_file to .gguf to use DSpark." Yellow
+    }
+    if ($pairs.Count -eq 0) { return }
+
+    Say ""
+    Say "  DSpark drafter found: $($pairs[0].Draft.Name)" Cyan
+    $script:ProbeDraft = $pairs[0].Draft.FullName
+
+    $caps = Test-DsparkRuntime $script:exe
+    # Custom build (e.g. self-compiled PR #32218) dropped into runtime\dspark\
+    if (-not $caps) {
+        foreach ($d in @((Join-Path $RUNTIME_DIR "dspark"), (Join-Path $RUNTIME_DIR "dspark-$backend"))) {
+            $e = Join-Path $d "llama-server.exe"
+            if (Test-Path $e) {
+                $c = Test-DsparkRuntime $e
+                if ($c) { $script:exe = $e; $caps = $c; Say "  Using custom DSpark build: $e" Green; break }
+            }
+        }
+    }
+    # One official update attempt (router children run the same exe, so the
+    # whole runtime must support DSpark, not just one model).
+    if (-not $caps) {
+        Say "  Current llama.cpp build cannot use this DSpark drafter (needs PR #32218 support and a matching format)." Yellow
+        Say "  Checking for a newer official build ..." Yellow
+        try {
+            $latest = Get-LatestReleaseForBackend $backend
+            $localTag = Get-LocalReleaseTag $script:exe
+            $newer = $true
+            if ($latest -and $localTag) {
+                $ln = Get-TagNumber $localTag; $rn = Get-TagNumber $latest.Tag
+                if ($ln -and $rn) { $newer = ($rn -gt $ln) } else { $newer = ($latest.Tag -ne $localTag) }
+            }
+            if ($latest -and $newer) {
+                $running = Get-Process -Name "llama-server" -ErrorAction SilentlyContinue
+                if ($running) { throw "llama-server is already running; close it and start again." }
+                $script:exe = Install-PortableRuntime -IsUpdate
+                $script:HelpCache = @{}
+                $caps = Test-DsparkRuntime $script:exe
+            } else {
+                Say "  Already on the newest official build ($localTag)." Yellow
+            }
+        } catch {
+            Say "  Official update skipped: $($_.Exception.Message)" Yellow
+        }
+    }
+    if (-not $caps) {
+        Say ""
+        Say "  DSpark is NOT enabled: no runtime that supports AND can read this drafter was found." Yellow
+        Say "  If the drafter is from a different llama.cpp revision, re-download it from the model page when it is updated." Yellow
+        Say "  The model will still load normally, just without speculative decoding." Yellow
+        Say "  To enable it: run update.bat for the newest official build (PR #32218 is merged upstream)," Yellow
+        Say "  or put a llama-server.exe that supports it (with its DLLs) into runtime\dspark\ ." Yellow
+        return
+    }
+    $script:DsparkCaps = $caps
+    $script:DsparkActive = $true
+    $script:SpecRegistry["draft-dspark"] = @{
+        Label = "DSpark"; Caps = $caps; Candidates = $DSPARK_NMAX_CANDIDATES
+        MinGain = $DSPARK_MIN_GAIN; DraftNgl = $DSPARK_DRAFT_NGL
+        Suffix = "-dspark"; Active = $true
+    }
+    Say "  DSpark available; it is auto-tuned per model and used only where it measures faster." Green
+}
+
+# Automatic discovery of every other speculative type this runtime
+# supports (MTP included): parse --spec-type values from --help, pair
+# drafters found under models\ with main models by name, probe that the
+# runtime can load each drafter, and register the type for per-model
+# auto-tuning in New-PresetsFile. No type list is hard-coded here, so a
+# future upstream draft-<type> works after update.bat alone. Any failure
+# degrades to "no drafter" for that type; normal models keep working.
+# Run after Initialize-Dspark so it probes whichever runtime DSpark
+# settled on. DSpark itself keeps its custom-build / update dance above.
+function Initialize-SpecAuto {
+    $script:MtpActive = $false
+    $script:MtpCaps = $null
+    if (-not (Test-Path $MODELS_DIR)) { return }
+    # Refresh discovery against the settled runtime (DSpark may have
+    # switched $script:exe), then move newly recognised drafters aside.
+    $script:SpecTypes = @(Get-SpecTypes $script:exe)
+    Move-DraftersAside
+    $draftTypes = @($script:SpecTypes | Where-Object { $_ -like "draft-*" -and $_ -ne "draft-dspark" })
+    $ngramTypes = @($script:SpecTypes | Where-Object { $_ -like "ngram-*" })
+    if ($ngramTypes.Count -gt 0) {
+        Say "  Speculative types in this build: $(($script:SpecTypes) -join ', ')" DarkGray
+    }
+    $mains = @(Get-ChildItem $MODELS_DIR -Recurse -Filter "*.gguf" -File -ErrorAction SilentlyContinue |
+               Where-Object { $_.Name -notmatch '^mmproj' -and -not (Test-IsDraftFileName $_.Name) })
+    foreach ($specType in $draftTypes) {
+        $label = Get-SpecLabel $specType
+        if ($specType -eq "draft-mtp" -and $MTP -eq "off") { continue }
+        if ($specType -ne "draft-mtp" -and $SPEC_AUTO -eq "off") { continue }
+        $pairs = @()
+        foreach ($m in $mains) {
+            $d = Find-SpecDraft $m $specType
+            if ($d) { $pairs += @{ Main = $m; Draft = $d } }
+        }
+        if ($pairs.Count -eq 0) { continue }
+        Say ""
+        Say "  $label drafter found: $($pairs[0].Draft.Name)" Cyan
+        $script:ProbeDraft = $pairs[0].Draft.FullName
+        $caps = Test-SpecRuntime $script:exe $specType $label
+        if (-not $caps) {
+            Say ""
+            Say "  $label is NOT enabled: this llama.cpp build cannot use $specType or cannot read the drafter." Yellow
+            Say "  The model will still load normally, just without speculative decoding." Yellow
+            Say "  To enable it: run update.bat for the newest official build." Yellow
+            continue
+        }
+        $minGain = if ($specType -eq "draft-mtp") { $MTP_MIN_GAIN } else { $SPEC_AUTO_MIN_GAIN }
+        $draftNgl = if ($specType -eq "draft-mtp") { $MTP_DRAFT_NGL } else { $SPEC_AUTO_DRAFT_NGL }
+        $script:SpecRegistry[$specType] = @{
+            Label = $label; Caps = $caps; Candidates = @(Get-SpecNmaxCandidates $specType)
+            MinGain = $minGain; DraftNgl = $draftNgl
+            Suffix = (Get-SpecSuffix $specType); Active = $true
+        }
+        if ($specType -eq "draft-mtp") {
+            $script:MtpCaps = $caps
+            $script:MtpActive = $true
+        }
+        Say "  $label available; it is auto-tuned per model and used only where it measures faster." Green
+    }
+}
+
+# Backwards-compatible name: MTP is now one discovered type among many.
+function Initialize-Mtp { Initialize-SpecAuto }
+
 $exe = Get-LocalRuntime
+$script:exe = $exe
 
 # ---------------------------------------------------------------------
 # 2b. Update-only mode (update.bat / -UpdateOnly)
@@ -592,6 +1351,7 @@ if ($UpdateOnly) {
         catch { Fail "Automatic llama.cpp installation failed.`n`n$($_.Exception.Message)" }
         Say ""
         Say "  Installed: $exe" Green
+        Invoke-DsparkAfterUpdate $exe
         Read-Host "  Press Enter to exit"; exit 0
     }
 
@@ -605,6 +1365,7 @@ if ($UpdateOnly) {
         catch { Fail "Update failed. Local runtime was left unchanged.`n`n$($_.Exception.Message)" }
         Say ""
         Say "  Updated: $exe" Green
+        Invoke-DsparkAfterUpdate $exe
         Read-Host "  Press Enter to exit"; exit 0
     }
 
@@ -631,6 +1392,7 @@ if ($UpdateOnly) {
     if ($isLatest) {
         Say ""
         Say "  Already up to date ($localTag). Nothing to download." Green
+        Invoke-DsparkAfterUpdate $exe
         Read-Host "  Press Enter to exit"; exit 0
     }
 
@@ -640,7 +1402,12 @@ if ($UpdateOnly) {
     catch { Fail "Update failed. Local runtime was left unchanged.`n`n$($_.Exception.Message)" }
     Say ""
     Say "  Updated to $($latest.Tag): $exe" Green
-    if (New-PresetsFile) { Say "  presets.ini auto-generated (fixed ctx-size, measured for this GPU + model)" Green }
+    Invoke-DsparkAfterUpdate $exe
+    # New-PresetsFile is defined further down; it is not available yet here.
+    # presets.ini is generated / refreshed on the next normal launch.
+    if (Get-Command New-PresetsFile -ErrorAction SilentlyContinue) {
+        if (New-PresetsFile) { Say "  presets.ini auto-generated (fixed ctx-size, measured for this GPU + model)" Green }
+    }
     Read-Host "  Press Enter to exit"; exit 0
 }
 
@@ -652,10 +1419,17 @@ if (-not $exe) {
 if (-not $exe -or -not (Test-Path $exe)) {
     Fail "llama-server.exe was not found after installation."
 }
+$script:exe = $exe
 
 # Create update.bat in the package root if it is missing, so an older
 # copy of this package gains the updater on its next launch.
 Ensure-UpdateLauncher
+
+# DSpark: may switch $exe to a DSpark-capable runtime (custom build or one
+# official update). Must run before the --help probe below.
+Initialize-Dspark
+Initialize-SpecAuto
+$exe = $script:exe
 
 Say ""
 Say "  llama.cpp    : $exe" Green
@@ -758,12 +1532,21 @@ Say "  Backend      : $backendLabel" Green
 Say "  Port         : $PORT" Green
 Say "  Thinking     : $(switch ($THINKING) { 'off' { 'off (answer directly)' } 'on' { 'on' } default { 'follow model default' } })" Green
 Say "  Max predict  : $MAX_PREDICT tokens" Green
+Say "  DSpark       : $(if ($script:DsparkActive) { 'available (used only where measured faster)' } elseif ($DSPARK -eq 'off') { 'off (disabled in script)' } else { 'off / no drafter found' })" Green
+Say "  MTP          : $(if ($script:MtpActive) { 'available (used only where measured faster)' } elseif ($MTP -eq 'off') { 'off (disabled in script)' } else { 'off / no drafter found' })" Green
+foreach ($t in @($script:SpecRegistry.Keys)) {
+    if ($t -ne "draft-dspark" -and $t -ne "draft-mtp" -and $script:SpecRegistry[$t].Active) {
+        Say "  $($script:SpecRegistry[$t].Label.PadRight(13)): available (used only where measured faster)" Green
+    }
+}
 
 # ---------------------------------------------------------------------
 # 6. Models directory
 # ---------------------------------------------------------------------
 if (-not (Test-Path $MODELS_DIR)) { New-Item -ItemType Directory -Path $MODELS_DIR | Out-Null }
-$ggufs = Get-ChildItem $MODELS_DIR -Recurse -Filter "*.gguf" -ErrorAction SilentlyContinue
+# Sidecar drafters (dspark-*, mtp-*, dflash-*) are not models on their own.
+$ggufs = @(Get-ChildItem $MODELS_DIR -Recurse -Filter "*.gguf" -ErrorAction SilentlyContinue |
+           Where-Object { -not (Test-IsDraftFileName $_.Name) })
 
 Say ""
 if ($ggufs.Count -eq 0) {
@@ -813,21 +1596,55 @@ if ($ggufs.Count -gt 8) { Say "    - ...and $($ggufs.Count - 8) more" DarkGray }
 #        warns and still writes the file with the tier ctx.
 # ---------------------------------------------------------------------
 function Get-SamplingForModel($modelName) {
+    # Inkling-2-Mini: model card recommends temp 1.0 with no truncation.
+    if ($modelName -match "Inkling-2-Mini") {
+        return @{ temp = "1.0"; "top-p" = "1.0"; "top-k" = "0"; "min-p" = "0.0" }
+    }
     if ($modelName -match "Qwen3") {
         return @{ temp = "0.7"; "top-p" = "0.8"; "top-k" = "20"; "min-p" = "0"; "presence-penalty" = "1.5" }
     }
     return $null
 }
 
-function Get-FittedCtx($modelPath, $mmprojPath) {
+# Parse the argument line llama-fit-params prints, e.g.
+#   -c 32768 -ngl 30 -ot blk\.14\.ffn_(up|down|gate)_(ch|)exps=CPU,...
+# Returns @{ Ctx; Ngl; OverrideTensor } or $null. Pure function, unit-tested.
+function ConvertFrom-FitParamsOutput($out) {
+    if (-not $out) { return $null }
+    $ctxN = $null; $ngl = $null; $ot = $null
+    foreach ($m in [regex]::Matches($out, '(?:^|\s)-c\s+(\d+)')) { $ctxN = [int]$m.Groups[1].Value }
+    foreach ($m in [regex]::Matches($out, '(?:^|\s)-ngl\s+(-?\d+)')) { $ngl = [int]$m.Groups[1].Value }
+    foreach ($m in [regex]::Matches($out, '(?:^|\s)-ot\s+(\S+)')) { $ot = $m.Groups[1].Value.Trim('"', "'") }
+    if (-not $ctxN) { return $null }
+    if ($ngl -ne $null -and $ngl -lt 0) { $ngl = $null }   # -1 = auto/all, nothing to pin
+    return @{ Ctx = $ctxN; Ngl = $ngl; OverrideTensor = $ot }
+}
+
+# Measure ctx + weight placement for one model with llama-fit-params.
+# Root cause of the Gemma 4 26B A4B ctx-size 4096 bug: fit shrinks ctx
+# first, down to its --fit-ctx floor (default 4096), and only then
+# offloads weights. A big MoE whose weights + mmproj nearly fill VRAM
+# therefore got ctx 4096 even though offloading experts to system RAM
+# (--n-cpu-moe / -ot ..._exps=CPU) leaves room for a full-size KV cache.
+# So ask fit for a target ctx explicitly (-c + --fit-ctx): ctx is then
+# locked and fit must offload experts/layers instead. Try the VRAM-tier
+# ctx first, then step down; the old shrink-ctx measurement is only the
+# last resort. The placement fit picks is returned so presets.ini can
+# pin it (n-gpu-layers / override-tensor) next to ctx-size.
+function Get-FittedPlacement($modelPath, $mmprojPath, $draftPath) {
     if (-not $exe -or -not (Test-Path $exe)) { return $null }
     $fitExe = Join-Path (Split-Path $exe -Parent) "llama-fit-params.exe"
     if (-not (Test-Path $fitExe)) { return $null }
-    $reserveMiB = 1024
+    $reserveMiB = 2048   # headroom for compute buffers / fragmentation; fit-params only checks that weights + KV fit on paper
     if ($mmprojPath -and (Test-Path $mmprojPath)) {
         $reserveMiB += [int][Math]::Ceiling((Get-Item $mmprojPath).Length / 1MB)
     }
-    $out = $null
+    # The drafter sits fully on the GPU (-ngld 99) and fit-params does not know about it.
+    if ($draftPath -and (Test-Path $draftPath)) {
+        $reserveMiB += [int][Math]::Ceiling((Get-Item $draftPath).Length / 1MB) + 256
+    }
+    $targets = @()
+    foreach ($t in @($ctx, 16384, 8192)) { if ($t -ge 4096 -and $targets -notcontains $t) { $targets += $t } }
     # PS 5.1: this script runs with $ErrorActionPreference = "Stop", and
     # a native program writing log lines to stderr aborts the call under
     # Stop (same trap as the --help probe in section 4). Run it under
@@ -835,15 +1652,42 @@ function Get-FittedCtx($modelPath, $mmprojPath) {
     $prevEAP = $ErrorActionPreference
     $ErrorActionPreference = "Continue"
     try {
-        $out = (& $fitExe -m $modelPath --cache-type-k q8_0 --cache-type-v q8_0 --fit-target $reserveMiB 2>&1 | Out-String)
-    } catch { return $null } finally {
+        foreach ($target in $targets) {
+            $fitArgs = @("-m", $modelPath, "-c", "$target", "--cache-type-k", "q8_0", "--cache-type-v", "q8_0", "--fit-target", "$reserveMiB")
+            if (Has "--fit-ctx") { $fitArgs += @("--fit-ctx", "$target") }
+            $out = $null
+            try { $out = (& $fitExe @fitArgs 2>&1 | Out-String) } catch { $out = $null }
+            $place = ConvertFrom-FitParamsOutput $out
+            # Accept only if fit kept (nearly) the requested ctx; a much
+            # smaller ctx means this target does not fit even with
+            # expert/layer offload, so step down.
+            if ($place -and $place.Ctx -ge $target) {
+                if ($place.Ctx -gt $ctx) { $place.Ctx = $ctx }
+                return $place
+            }
+        }
+        # Last resort: the old measurement (no target ctx). fit may
+        # shrink ctx to 4096, but a small working ctx beats none.
+        $out = $null
+        try { $out = (& $fitExe -m $modelPath --cache-type-k q8_0 --cache-type-v q8_0 --fit-target $reserveMiB 2>&1 | Out-String) } catch { $out = $null }
+        $place = ConvertFrom-FitParamsOutput $out
+        if ($place -and $place.Ctx -ge 4096) {
+            # fit-params reports the largest ctx that fits on paper; for MoE
+            # models with small per-token KV that can be far beyond what runs
+            # well (observed: 72704 on a 16 GB card, generation stalled and
+            # the WebUI dropped the connection). Cap at the VRAM-tier ctx.
+            if ($place.Ctx -gt $ctx) { $place.Ctx = $ctx }
+            return $place
+        }
+    } finally {
         $ErrorActionPreference = $prevEAP
     }
-    if (-not $out) { return $null }
-    if ($out -match "-c\s+(\d+)") {
-        $n = [int]$Matches[1]
-        if ($n -ge 4096) { return $n }
-    }
+    return $null
+}
+
+function Get-FittedCtx($modelPath, $mmprojPath, $draftPath) {
+    $place = Get-FittedPlacement $modelPath $mmprojPath $draftPath
+    if ($place) { return $place.Ctx }
     return $null
 }
 
@@ -863,21 +1707,90 @@ function Get-ModelsSignature {
 #  - file was auto-generated (has a models-signature line) and the set of
 #    .gguf files in models\ changed (added / removed / replaced)  -> stale
 #  A hand-written file without the signature line is only checked for missing paths.
+function Get-EnvSignature {
+    $tag = ""
+    try { $tag = [string](Get-LocalReleaseTag $exe) } catch { }
+    $s = "{0}|{1}|{2}|{3}|tune9|nmax={4}|minGain={5}|mtpNmax={6}|mtpMinGain={7}|spec={8}|specAuto={9}" -f $gpuName, $vramGB, $backend, $tag, ($DSPARK_NMAX_CANDIDATES -join ","), $DSPARK_MIN_GAIN, ($MTP_NMAX_CANDIDATES -join ","), $MTP_MIN_GAIN, (($script:SpecTypes | Sort-Object) -join ","), $SPEC_AUTO   # tune9 = automatic spec-type discovery (tune8 = fitted placement); a runtime gaining a type regenerates presets once
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    $h = $sha.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($s))
+    return (($h[0..7] | ForEach-Object { $_.ToString("x2") }) -join "")
+}
+
+# "draft-dspark=on,draft-mtp=off,..." for every type the runtime
+# advertises; written into presets.ini so availability changes (e.g. a
+# runtime update adding a type) regenerate it exactly once.
+function Get-SpecActiveSummary {
+    $parts = @()
+    foreach ($t in @($script:SpecTypes | Sort-Object)) {
+        $on = $script:SpecRegistry.Contains($t) -and $script:SpecRegistry[$t].Active
+        $parts += ("{0}={1}" -f $t, $(if ($on) { "on" } else { "off" }))
+    }
+    if ($parts.Count -eq 0) { return "none" }
+    return ($parts -join ",")
+}
+
 function Get-PresetsStaleReason {
     $presetsPath = Join-Path $PSScriptRoot "presets.ini"
     if (-not (Test-Path $presetsPath)) { return $null }
     $content = @(Get-Content $presetsPath -ErrorAction SilentlyContinue)
     $sig = $null
+    $envSeen = $null
+    $dsparkSeen = "off"
+    $mtpSeen = "off"
+    $specSeen = $null
     foreach ($line in $content) {
-        if ($line -match '^\s*(model|mmproj)\s*=\s*(.+?)\s*$') {
+        if ($line -match '^\s*(model|mmproj|spec-draft-model|model-draft)\s*=\s*(.+?)\s*$') {
             $rel = $Matches[2]
             if ([System.IO.Path]::IsPathRooted($rel)) { $full = $rel } else { $full = Join-Path $PSScriptRoot $rel }
             if (-not (Test-Path -LiteralPath $full)) { return "file not found: $rel" }
         }
         elseif ($line -match '^;\s*models-signature:\s*(\w+)') { $sig = $Matches[1] }
+        elseif ($line -match '^;\s*dspark:\s*(\w+)') { $dsparkSeen = $Matches[1] }
+        elseif ($line -match '^;\s*mtp:\s*(\w+)') { $mtpSeen = $Matches[1] }
+        elseif ($line -match '^;\s*spec:\s*(.+)$') { $specSeen = $Matches[1].Trim() }
+        elseif ($line -match '^;\s*env-signature:\s*(\w+)') { $envSeen = $Matches[1] }
     }
     if ($sig -and ($sig -ne (Get-ModelsSignature))) { return "models folder changed" }
+    if ($sig -and -not $envSeen) { return "created by an older launcher; re-measuring for this machine" }
+    if ($sig -and ($envSeen -ne (Get-EnvSignature))) { return "GPU, backend, llama.cpp build or launcher tuning format changed; re-measuring" }
+    $dsparkNow = if ($script:DsparkActive) { "on" } else { "off" }
+    if ($sig -and ($dsparkSeen -ne $dsparkNow)) { return "DSpark availability changed ($dsparkSeen -> $dsparkNow)" }
+    $mtpNow = if ($script:MtpActive) { "on" } else { "off" }
+    if ($sig -and ($mtpSeen -ne $mtpNow)) { return "MTP availability changed ($mtpSeen -> $mtpNow)" }
+    $specNow = Get-SpecActiveSummary
+    if ($sig -and $specSeen -and ($specSeen -ne $specNow)) { return "speculative-decoding availability changed ($specSeen -> $specNow)" }
     return $null
+}
+
+function New-PresetSection($name, $comment, $modelRel, $mmprojRel, $ctxN, $draftFile, $nmax, $sampling, $specType, $caps, $draftNgl, $placement) {
+    $o = @()
+    $o += ("[{0}]" -f $name)
+    if ($comment) { $o += ("; {0}" -f $comment) }
+    $o += ("model = {0}" -f $modelRel)
+    if ($mmprojRel) { $o += ("mmproj = {0}" -f $mmprojRel) }
+    $o += ("ctx-size = {0}" -f $ctxN)
+    if ($placement -and $placement.Ngl) { $o += ("n-gpu-layers = {0}" -f $placement.Ngl) }
+    if ($placement -and $placement.OverrideTensor) {
+        # MoE experts (or other tensors) fit moved to system RAM so the
+        # ctx above fits in VRAM; without this line the model would OOM
+        # or fit would shrink ctx again at load time.
+        $o += ("override-tensor = {0}" -f $placement.OverrideTensor)
+    }
+    if ($draftFile) {
+        # Explicit paths + flags: works whether or not this build auto-pairs sidecar drafters.
+        $o += ("{0} = {1}" -f $caps.Model, (Get-RelToRoot $draftFile.FullName))
+        $o += ("{0} = {1}" -f $caps.Type, $specType)
+        $o += ("{0} = {1}" -f $caps.NMax, $nmax)
+        $o += ("{0} = {1}" -f $caps.Ngl, $draftNgl)
+    }
+    if ($sampling) {
+        $o += ("temp = {0}" -f $sampling.temp)
+        $o += ("top-p = {0}" -f $sampling["top-p"])
+        $o += ("top-k = {0}" -f $sampling["top-k"])
+        $o += ("min-p = {0}" -f $sampling["min-p"])
+        if ($sampling.ContainsKey("presence-penalty")) { $o += ("presence-penalty = {0}" -f $sampling["presence-penalty"]) }
+    }
+    return $o
 }
 
 function New-PresetsFile {
@@ -885,7 +1798,7 @@ function New-PresetsFile {
     if (Test-Path $presetsPath) { return $false }
     if (-not (Test-Path $MODELS_DIR)) { return $false }
     $folders = Get-ChildItem $MODELS_DIR -Directory -ErrorAction SilentlyContinue | Where-Object {
-        @(Get-ChildItem $_.FullName -Filter "*.gguf" -File -ErrorAction SilentlyContinue | Where-Object { $_.Name -notmatch "^mmproj" }).Count -gt 0
+        @(Get-ChildItem $_.FullName -Filter "*.gguf" -File -ErrorAction SilentlyContinue | Where-Object { $_.Name -notmatch "^mmproj" -and -not (Test-IsDraftFileName $_.Name) }).Count -gt 0
     }
     if (-not $folders -or $folders.Count -eq 0) { return $false }
     $lines = @()
@@ -895,38 +1808,77 @@ function New-PresetsFile {
     $lines += "; Regenerated automatically (old file saved as presets.ini.bak) when a model/mmproj path here is missing"
     $lines += "; or the .gguf files in models\ change. To stop that, delete the models-signature line below."
     $lines += "; models-signature: $(Get-ModelsSignature)"
+    $lines += "; env-signature: $(Get-EnvSignature)"
+    $lines += "; dspark: $(if ($script:DsparkActive) { 'on' } else { 'off' })"
+    $lines += "; mtp: $(if ($script:MtpActive) { 'on' } else { 'off' })"
+    $lines += "; spec: $(Get-SpecActiveSummary)"
     $lines += ""
     $lines += "version = 1"
     $lines += ""
     $lines += "[*]"
     $lines += "ctx-size = 0"
     foreach ($folder in $folders) {
-        $mainFiles = @(Get-ChildItem $folder.FullName -Filter "*.gguf" -File -ErrorAction SilentlyContinue | Where-Object { $_.Name -notmatch "^mmproj" } | Sort-Object Length -Descending)
+        $mainFiles = @(Get-ChildItem $folder.FullName -Filter "*.gguf" -File -ErrorAction SilentlyContinue | Where-Object { $_.Name -notmatch "^mmproj" -and -not (Test-IsDraftFileName $_.Name) } | Sort-Object Length -Descending)
         $main = $mainFiles[0]
         $mmprojFile = @(Get-ChildItem $folder.FullName -Filter "mmproj*.gguf" -File -ErrorAction SilentlyContinue | Sort-Object Length -Descending | Select-Object -First 1)
         $mmprojPath = $null
         if ($mmprojFile) { $mmprojPath = $mmprojFile.FullName }
         $modelRel = ("./models/{0}/{1}" -f $folder.Name, $main.Name)
-        $fitted = Get-FittedCtx $main.FullName $mmprojPath
-        $modelCtx = $ctx
-        if ($fitted) { $modelCtx = $fitted }
+        $draftFile = $null; $draftLabel = $null; $draftSpec = $null; $draftCaps = $null
+        $draftCands = $null; $draftMinGain = $null; $draftNgl = $null; $draftSuffix = $null
+        # Priority: DSpark, then MTP, then any other discovered type in
+        # --help order. First active type with a paired drafter wins.
+        $typeOrder = @()
+        foreach ($t in @("draft-dspark", "draft-mtp")) {
+            if ($script:SpecRegistry.Contains($t)) { $typeOrder += $t }
+        }
+        foreach ($t in @($script:SpecTypes)) {
+            if ($typeOrder -notcontains $t -and $script:SpecRegistry.Contains($t)) { $typeOrder += $t }
+        }
+        foreach ($t in $typeOrder) {
+            $reg = $script:SpecRegistry[$t]
+            if (-not $reg.Active) { continue }
+            $cand = if ($t -eq "draft-dspark") { Find-DsparkDraft $main } else { Find-SpecDraft $main $t }
+            if ($cand) {
+                $draftFile = $cand; $draftLabel = $reg.Label; $draftSpec = $t; $draftCaps = $reg.Caps
+                $draftCands = $reg.Candidates; $draftMinGain = $reg.MinGain
+                $draftNgl = $reg.DraftNgl; $draftSuffix = $reg.Suffix
+                break
+            }
+        }
+        $sampling = Get-SamplingForModel $main.Name
+        if (-not $sampling) { $sampling = Get-SamplingForModel $folder.Name }
+        $placeBase = Get-FittedPlacement $main.FullName $mmprojPath $null
+        $fitted = $null; $modelCtx = $ctx
+        if ($placeBase) { $fitted = $placeBase.Ctx; $modelCtx = $placeBase.Ctx }
+        $mode = "off"; $nmax = 0; $tuneSummary = $null; $ctxDraft = $modelCtx; $placeDraft = $placeBase
+        if ($draftFile) {
+            $placeDraft = Get-FittedPlacement $main.FullName $mmprojPath $draftFile.FullName
+            $ctxDraft = $ctx
+            if ($placeDraft) { $ctxDraft = $placeDraft.Ctx }
+            $tune = Get-DraftTune $draftLabel $draftSpec $draftCaps $draftCands $draftMinGain $draftNgl $main $mmprojPath $draftFile $modelCtx $ctxDraft $sampling $placeBase $placeDraft
+            $mode = $tune.Mode; $nmax = $tune.NMax; $tuneSummary = $tune.Summary
+        }
         if ($main.Length -gt (($ramGB + $pageGB) * 1GB)) {
             Say ("  Warning: {0} ({1:N1} GB) is larger than RAM + pagefile; it may not load." -f $main.Name, ($main.Length / 1GB)) Yellow
         }
+        $mmprojRel = $null
+        if ($mmprojFile) { $mmprojRel = ("./models/{0}/{1}" -f $folder.Name, $mmprojFile.Name) }
+        $how = if ($fitted) { "measured by llama-fit-params" } else { "VRAM-tier fallback" }
         $lines += ""
-        $lines += ("[{0}]" -f $folder.Name)
-        $lines += ("model = {0}" -f $modelRel)
-        if ($mmprojFile) { $lines += ("mmproj = ./models/{0}/{1}" -f $folder.Name, $mmprojFile.Name) }
-        $lines += ("ctx-size = {0}" -f $modelCtx)
-        $sampling = Get-SamplingForModel $folder.Name
-        if ($sampling) {
-            $lines += ("temp = {0}" -f $sampling.temp)
-            $lines += ("top-p = {0}" -f $sampling["top-p"])
-            $lines += ("top-k = {0}" -f $sampling["top-k"])
-            $lines += ("min-p = {0}" -f $sampling["min-p"])
-            $lines += ("presence-penalty = {0}" -f $sampling["presence-penalty"])
+        if ($mode -eq "on") {
+            $lines += (New-PresetSection $folder.Name $tuneSummary $modelRel $mmprojRel $ctxDraft $draftFile $nmax $sampling $draftSpec $draftCaps $draftNgl $placeDraft)
+            Say ("  presets.ini: [{0}] ctx-size = {1} ({2}) + {3} n-max {4}" -f $folder.Name, $ctxDraft, $how, $draftLabel, $nmax) Green
+        } else {
+            $lines += (New-PresetSection $folder.Name $tuneSummary $modelRel $mmprojRel $modelCtx $null 0 $sampling $null $null $null $placeBase)
+            Say ("  presets.ini: [{0}] ctx-size = {1} ({2})" -f $folder.Name, $modelCtx, $how) Green
+            if ($mode -eq "variant") {
+                $lines += ""
+                $vName = $folder.Name + $draftSuffix
+                $lines += (New-PresetSection $vName "Same model with $draftLabel`: faster for code / structured output, slower for long free-form writing. Pick it in the model list when you need it." $modelRel $mmprojRel $ctxDraft $draftFile $nmax $sampling $draftSpec $draftCaps $draftNgl $placeDraft)
+                Say ("  presets.ini: [{0}] ctx-size = {1} + {2} n-max {3} (extra entry for code / structured output)" -f $vName, $ctxDraft, $draftLabel, $nmax) Green
+            }
         }
-        Say ("  presets.ini: [{0}] ctx-size = {1}{2}" -f $folder.Name, $modelCtx, $(if ($fitted) { " (measured by llama-fit-params)" } else { " (VRAM-tier fallback)" })) Green
     }
     $lines | Set-Content -Path $presetsPath -Encoding ASCII
     return $true
